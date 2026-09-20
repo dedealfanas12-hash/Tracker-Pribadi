@@ -354,6 +354,7 @@
       <div class="stat-item"><div class="stat-label">Total nilai</div><div class="stat-value" id="pf-total-nilai">Rp0</div></div>
       <div class="stat-item"><div class="stat-label">Total modal</div><div class="stat-value" id="pf-total-modal">Rp0</div></div>
       <div class="stat-item"><div class="stat-label">Laba/Rugi</div><div class="stat-value" id="pf-laba-rugi">Rp0</div></div>
+      <div class="stat-item"><div class="stat-label">Dividen/Hasil lain</div><div class="stat-value brass" id="pf-dividen">Rp0</div></div>
       <div class="stat-item"><div class="stat-label">Return</div><div class="stat-value" id="pf-return">0%</div></div>
     </div>
 
@@ -380,7 +381,7 @@
           <button type="button" class="btn btn-ghost" id="pf-cancel-btn" style="display:none;">Batal</button>
         </div>
       </form>
-      <p class="sub-note">Untuk aset kategori Cash, nilai kini mengikuti nominal modal — unit dan harga diabaikan. Dividen/hasil lain ikut ditambahkan ke Nilai Kini (dan otomatis ke Laba/Rugi) — cocok untuk dividen saham, bagi hasil reksadana, bunga, atau staking reward, supaya Nilai Kini mencerminkan nilai portofolio yang sebenarnya. Berlaku untuk semua kategori aset. CoinGecko ID dipakai untuk isi otomatis harga kini aset Crypto lewat tombol "Refresh harga crypto" — cari ID-nya di coingecko.com/en/coins/[nama].</p>
+      <p class="sub-note">Untuk aset kategori Cash, nilai kini mengikuti nominal modal — unit dan harga diabaikan. Nilai Kini = Modal + Laba/Rugi (murni dari harga) + Dividen/Hasil lain — keduanya ditampilkan sebagai kolom terpisah supaya jelas mana untung dari harga, mana dari dividen/bagi hasil/bunga/staking reward. Berlaku untuk semua kategori aset. CoinGecko ID dipakai untuk isi otomatis harga kini aset Crypto lewat tombol "Refresh harga crypto" — cari ID-nya di coingecko.com/en/coins/[nama].</p>
     </div>
 
     <div class="card">
@@ -396,7 +397,7 @@
           <thead><tr>
             <th>Aset</th><th>Kategori</th><th class="num">Unit</th><th class="num">Modal</th>
             <th class="num">Harga kini</th><th class="num">Nilai kini</th><th class="num">Laba/Rugi</th>
-            <th class="num">% Folio</th><th></th>
+            <th class="num">Dividen/Hasil lain</th><th class="num">% Folio</th><th></th>
           </tr></thead>
           <tbody id="portofolio-rows"></tbody>
         </table>
@@ -780,16 +781,20 @@
     if (status === 'Defisit') return 'Defisit: kurangi pengeluaran di kategori yang melebihi budget.';
     return 'Seimbang: pemasukan dan pengeluaran seimbang periode ini.';
   }
+  function nilaiPasarAset(a){
+    if (a.kategori === 'Cash') return a.modal;
+    return (a.unit || 0) * (a.hargaKini || 0);
+  }
   function nilaiKiniAset(a){
-    if (a.kategori === 'Cash') return a.modal + (a.hasilLain || 0);
-    return (a.unit || 0) * (a.hargaKini || 0) + (a.hasilLain || 0);
+    return nilaiPasarAset(a) + (a.hasilLain || 0);
   }
   function labaRugiAset(a){
-    return nilaiKiniAset(a) - a.modal;
+    return nilaiPasarAset(a) - a.modal;
   }
   function totalNilaiPortofolio(){ return state.portofolio.reduce(function(s,a){ return s + nilaiKiniAset(a); },0); }
   function totalModalPortofolio(){ return state.portofolio.reduce(function(s,a){ return s + a.modal; },0); }
   function totalHasilLainPortofolio(){ return state.portofolio.reduce(function(s,a){ return s + (a.hasilLain||0); },0); }
+  function totalLabaRugiPortofolio(){ return state.portofolio.reduce(function(s,a){ return s + labaRugiAset(a); },0); }
   function totalTabungan(){
     var rumah = state.tabungan.rumah.entries.reduce(function(s,e){ return s+e.nilai; },0);
     var motor = state.tabungan.motor.entries.reduce(function(s,e){ return s+e.nilai; },0);
@@ -914,13 +919,16 @@
   function renderPortofolio(){
     var totalNilai = totalNilaiPortofolio();
     var totalModal = totalModalPortofolio();
-    var labaRugi = totalNilai - totalModal;
-    var ret = totalModal !== 0 ? labaRugi/totalModal : 0;
+    var labaRugi = totalLabaRugiPortofolio();
+    var totalDividen = totalHasilLainPortofolio();
+    var ret = totalModal !== 0 ? (totalNilai - totalModal)/totalModal : 0;
     $('#pf-total-nilai').textContent = rupiah(totalNilai);
     $('#pf-total-modal').textContent = rupiah(totalModal);
     var lr = $('#pf-laba-rugi');
     lr.textContent = rupiah(labaRugi);
     lr.className = 'stat-value ' + (labaRugi < 0 ? 'negative' : 'positive');
+    var dv = $('#pf-dividen');
+    if (dv) dv.textContent = rupiah(totalDividen);
     var rt = $('#pf-return');
     rt.textContent = (ret>=0?'+':'') + pct1(ret);
     rt.className = 'stat-value ' + (ret < 0 ? 'negative' : 'positive');
@@ -929,13 +937,13 @@
       var nk = nilaiKiniAset(a);
       var lrItem = labaRugiAset(a);
       var pctFolio = totalNilai > 0 ? nk/totalNilai : 0;
-      var hasilLainNote = a.hasilLain ? '<div class="muted" style="text-align:right;">termasuk dividen/hasil lain ' + rupiah(a.hasilLain) + '</div>' : '';
       return '<tr><td>' + esc(a.nama) + '</td><td class="muted">' + esc(a.kategori) + '</td>' +
         '<td class="num">' + trimNum(a.unit) + '</td>' +
         '<td class="num">' + rupiah(a.modal) + '</td>' +
         '<td class="num">' + trimNum(a.hargaKini,2) + '</td>' +
-        '<td class="num">' + rupiah(nk) + hasilLainNote + '</td>' +
+        '<td class="num">' + rupiah(nk) + '</td>' +
         '<td class="num" style="color:' + (lrItem<0?'var(--negative)':'var(--positive)') + '">' + rupiah(lrItem) + '</td>' +
+        '<td class="num muted">' + (a.hasilLain ? rupiah(a.hasilLain) : '–') + '</td>' +
         '<td class="num">' + pct1(pctFolio) + '</td>' +
         '<td class="row-actions"><button type="button" class="btn-text" data-action="edit-portofolio" data-id="' + a.id + '">Ubah</button>' +
         '<button type="button" class="btn-text danger" data-action="delete-portofolio" data-id="' + a.id + '">Hapus</button></td></tr>';
