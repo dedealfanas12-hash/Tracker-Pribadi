@@ -380,7 +380,7 @@
           <button type="button" class="btn btn-ghost" id="pf-cancel-btn" style="display:none;">Batal</button>
         </div>
       </form>
-      <p class="sub-note">Untuk aset kategori Cash, nilai kini mengikuti nominal modal — unit dan harga diabaikan. Dividen/hasil lain menambah Laba/Rugi secara terpisah dari perubahan harga unit — cocok untuk dividen saham, bagi hasil reksadana, bunga, atau staking reward. Berlaku untuk semua kategori aset. CoinGecko ID dipakai untuk isi otomatis harga kini aset Crypto lewat tombol "Refresh harga crypto" — cari ID-nya di coingecko.com/en/coins/[nama].</p>
+      <p class="sub-note">Untuk aset kategori Cash, nilai kini mengikuti nominal modal — unit dan harga diabaikan. Dividen/hasil lain ikut ditambahkan ke Nilai Kini (dan otomatis ke Laba/Rugi) — cocok untuk dividen saham, bagi hasil reksadana, bunga, atau staking reward, supaya Nilai Kini mencerminkan nilai portofolio yang sebenarnya. Berlaku untuk semua kategori aset. CoinGecko ID dipakai untuk isi otomatis harga kini aset Crypto lewat tombol "Refresh harga crypto" — cari ID-nya di coingecko.com/en/coins/[nama].</p>
     </div>
 
     <div class="card">
@@ -781,11 +781,11 @@
     return 'Seimbang: pemasukan dan pengeluaran seimbang periode ini.';
   }
   function nilaiKiniAset(a){
-    if (a.kategori === 'Cash') return a.modal;
-    return (a.unit || 0) * (a.hargaKini || 0);
+    if (a.kategori === 'Cash') return a.modal + (a.hasilLain || 0);
+    return (a.unit || 0) * (a.hargaKini || 0) + (a.hasilLain || 0);
   }
   function labaRugiAset(a){
-    return (nilaiKiniAset(a) - a.modal) + (a.hasilLain || 0);
+    return nilaiKiniAset(a) - a.modal;
   }
   function totalNilaiPortofolio(){ return state.portofolio.reduce(function(s,a){ return s + nilaiKiniAset(a); },0); }
   function totalModalPortofolio(){ return state.portofolio.reduce(function(s,a){ return s + a.modal; },0); }
@@ -914,8 +914,7 @@
   function renderPortofolio(){
     var totalNilai = totalNilaiPortofolio();
     var totalModal = totalModalPortofolio();
-    var totalHasilLain = totalHasilLainPortofolio();
-    var labaRugi = (totalNilai - totalModal) + totalHasilLain;
+    var labaRugi = totalNilai - totalModal;
     var ret = totalModal !== 0 ? labaRugi/totalModal : 0;
     $('#pf-total-nilai').textContent = rupiah(totalNilai);
     $('#pf-total-modal').textContent = rupiah(totalModal);
@@ -935,8 +934,8 @@
         '<td class="num">' + trimNum(a.unit) + '</td>' +
         '<td class="num">' + rupiah(a.modal) + '</td>' +
         '<td class="num">' + trimNum(a.hargaKini,2) + '</td>' +
-        '<td class="num">' + rupiah(nk) + '</td>' +
-        '<td class="num" style="color:' + (lrItem<0?'var(--negative)':'var(--positive)') + '">' + rupiah(lrItem) + hasilLainNote + '</td>' +
+        '<td class="num">' + rupiah(nk) + hasilLainNote + '</td>' +
+        '<td class="num" style="color:' + (lrItem<0?'var(--negative)':'var(--positive)') + '">' + rupiah(lrItem) + '</td>' +
         '<td class="num">' + pct1(pctFolio) + '</td>' +
         '<td class="row-actions"><button type="button" class="btn-text" data-action="edit-portofolio" data-id="' + a.id + '">Ubah</button>' +
         '<button type="button" class="btn-text danger" data-action="delete-portofolio" data-id="' + a.id + '">Hapus</button></td></tr>';
@@ -1254,6 +1253,7 @@
         state.portofolio.push(data);
       }
       resetPortofolioForm();
+      renderDashboard();
       renderPortofolio();
       saveState();
     });
@@ -1265,6 +1265,7 @@
       if (btn.dataset.action === 'delete-portofolio'){
         if (confirm('Hapus aset ini dari portofolio?')){
           state.portofolio = state.portofolio.filter(function(a){ return a.id !== id; });
+          renderDashboard();
           renderPortofolio(); saveState();
         }
       } else if (btn.dataset.action === 'edit-portofolio'){
@@ -1340,6 +1341,7 @@
           }
         });
         if (updated.length > 0){
+          renderDashboard();
           renderPortofolio();
           saveState();
           statusEl.textContent = 'Harga diperbarui (CoinGecko): ' + updated.join(', ') + '.';
