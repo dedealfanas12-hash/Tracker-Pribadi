@@ -140,6 +140,20 @@
   .progress > .fill{ height:100%; background:var(--brass); }
   .progress-label{ display:flex; justify-content:space-between; font-size:12.5px; color:var(--steel); margin-top:6px; }
 
+  /* ---------- Bar chart (category over/under budget) ---------- */
+  .bar-row{ display:grid; grid-template-columns:128px 1fr 58px; gap:10px; align-items:center; padding:8px 0; border-bottom:1px solid var(--rule); }
+  .bar-row:last-child{ border-bottom:none; }
+  .bar-label{ font-size:12.5px; color:var(--paper); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .bar-label small{ display:block; color:var(--steel); font-size:11px; }
+  .bar-track{ height:10px; background:var(--rule); border-radius:5px; overflow:hidden; }
+  .bar-fill{ height:100%; border-radius:5px; }
+  .bar-fill.under{ background:var(--positive); }
+  .bar-fill.over{ background:var(--negative); }
+  .bar-fill.warn{ background:var(--brass); }
+  .bar-pct{ text-align:right; font-family:var(--font-mono); font-size:12px; font-variant-numeric:tabular-nums; }
+  .bar-legend{ display:flex; gap:14px; flex-wrap:wrap; font-size:11.5px; color:var(--steel); margin-top:12px; }
+  .bar-legend i{ display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:5px; vertical-align:middle; }
+
   /* ---------- Misc ---------- */
   .two-col{ display:grid; grid-template-columns:1fr 1fr; gap:20px; }
   .sub-note{ font-size:12px; color:var(--steel-dim); margin-top:10px; }
@@ -323,6 +337,18 @@
           <tbody id="budget-rows"></tbody>
         </table>
       </div>
+    </div>
+
+    <div class="card">
+      <h2 class="section-title">Grafik realisasi kategori<small>Periode berjalan, diurutkan dari yang paling boros</small></h2>
+      <div id="budget-chart"></div>
+      <div class="bar-legend"><span><i style="background:var(--positive)"></i>Dalam budget</span><span><i style="background:var(--negative)"></i>Melebihi budget</span></div>
+    </div>
+
+    <div class="card">
+      <h2 class="section-title">Paling sering melebihi budget<small id="freq-sub">Berdasarkan periode tercatat</small></h2>
+      <div id="budget-freq"></div>
+      <div class="bar-legend"><span><i style="background:var(--negative)"></i>Sering (&ge; 50% periode)</span><span><i style="background:var(--brass)"></i>Kadang-kadang</span></div>
     </div>
 
     <div class="card">
@@ -572,6 +598,7 @@
   </section>
 
   <footer class="app-footer" id="sync-status-footer">Data tersimpan otomatis di perangkat ini.</footer>
+  <div id="app-version" style="text-align:center;color:var(--steel-dim);font-size:11px;padding:0 0 10px;"></div>
 </div>
 
 <script>
@@ -707,25 +734,54 @@
     return Promise.resolve();
   }
 
+  var APP_VERSION = 'v2026.12.16-a';
+  var SYNCMETA_KEY = 'pundi-syncmeta';
+  // syncMeta remembers, per device, which cloud version this device last synced with and whether it has edits the
+  // cloud hasn't received yet. So opening the app on a second device only asks "which data to keep?" when BOTH sides
+  // really changed independently - not every time the cloud is simply newer.
+  var syncMeta = { uid: null, lastSynced: null, dirty: false };
+  var lastPushTs = 0;
+
+  function writeSyncMeta(){ return localSet(SYNCMETA_KEY, JSON.stringify(syncMeta)); }
+
   function loadState(){
-    return localGet(STORAGE_KEY).then(function(raw){
-      state = raw ? JSON.parse(raw) : deepClone(SEED);
+    return Promise.all([localGet(STORAGE_KEY), localGet(SYNCMETA_KEY)]).then(function(r){
+      state = r[0] ? JSON.parse(r[0]) : deepClone(SEED);
+      var m = null;
+      try { m = r[1] ? JSON.parse(r[1]) : null; } catch(e){ m = null; }
+      syncMeta = m || { uid: null, lastSynced: null, dirty: stateHasContent(state) };
     }).then(afterLoad);
   }
   function afterLoad(){
     renderAll();
     localSet(STORAGE_KEY, JSON.stringify(state));
-    refreshCryptoPrices(true); // auto-refresh crypto prices once on every load, no need to tap the button
+    // Without cloud sync, refresh crypto prices right away. With cloud sync, wait until sign-in / the cloud copy has
+    // settled first (see setupAuth + attachFirestoreListener) so fresh prices never look like a "data conflict".
+    if (!firebaseEnabled) refreshCryptoPrices(true);
+  }
+
+  function pushStateToCloud(user){
+    var json = JSON.stringify(state);
+    var ts = Date.now();
+    lastPushTs = ts;
+    return firestoreDocRef(user).set({ data: json, updatedAt: ts }).then(function(){
+      if (ts === lastPushTs){
+        syncMeta = { uid: user.uid, lastSynced: ts, dirty: false };
+        writeSyncMeta();
+      }
+    }).catch(function(e){
+      console.error('Gagal sinkron ke cloud', e);
+      setSyncStatus('Gagal sinkron ke cloud (' + e.message + ') — perubahan tetap tersimpan lokal.');
+    });
   }
 
   function saveState(){
     var json = JSON.stringify(state);
     localSet(STORAGE_KEY, json); // always keep a fast local copy too, even when signed in
+    syncMeta.dirty = true;
+    writeSyncMeta();
     if (firebaseEnabled && firebaseUser && firestoreDocReady){
-      firestoreDocRef(firebaseUser).set({ data: json, updatedAt: Date.now() }).catch(function(e){
-        console.error('Gagal sinkron ke cloud', e);
-        setSyncStatus('Gagal sinkron ke cloud (' + e.message + ') — perubahan tetap tersimpan lokal.');
-      });
+      pushStateToCloud(firebaseUser);
     }
     return Promise.resolve();
   }
@@ -766,43 +822,65 @@
            (s.riwayat && s.riwayat.length > 0) ||
            rumahN > 0 || motorN > 0 || liburanN > 0;
   }
+  // Compare two states ignoring prices that CoinGecko refreshes automatically (not user-entered data).
+  function comparableState(s){
+    var x = JSON.parse(JSON.stringify(s));
+    (x.portofolio || []).forEach(function(a){
+      if (resolveCoingeckoId(a.coingeckoId) || a.kategori === 'Crypto') delete a.hargaKini;
+    });
+    return JSON.stringify(x);
+  }
+  function adoptCloudState(cloudDataStr, cloudTs, user){
+    state = JSON.parse(cloudDataStr);
+    syncMeta = { uid: user.uid, lastSynced: cloudTs || null, dirty: false };
+    writeSyncMeta();
+  }
   function attachFirestoreListener(user){
     firestoreDocReady = false;
     setSyncStatus('Menyambungkan ke cloud...');
     var isFirstSnapshot = true;
     firestoreUnsub = firestoreDocRef(user).onSnapshot(function(doc){
-      var cloudDataStr = (doc.exists && doc.data() && doc.data().data) ? doc.data().data : null;
-      if (cloudDataStr){
-        var localBefore = state;
-        var sameContent = (JSON.stringify(localBefore) === cloudDataStr);
-        if (isFirstSnapshot && stateHasContent(localBefore) && !sameContent){
+      var data = doc.exists ? doc.data() : null;
+      var cloudDataStr = (data && data.data) ? data.data : null;
+      var cloudTs = (data && data.updatedAt) ? data.updatedAt : 0;
+      var wasFirst = isFirstSnapshot;
+      if (wasFirst && syncMeta.uid && syncMeta.uid !== user.uid){
+        // this device last synced with a different Google account
+        syncMeta = { uid: user.uid, lastSynced: null, dirty: stateHasContent(state) };
+      }
+      if (!cloudDataStr){
+        // no cloud copy yet for this account - seed it with whatever is on this device
+        pushStateToCloud(user);
+      } else if (!wasFirst){
+        adoptCloudState(cloudDataStr, cloudTs, user); // live update from another device, or the echo of our own write
+      } else {
+        var same = comparableState(state) === comparableState(JSON.parse(cloudDataStr));
+        if (same || !syncMeta.dirty){
+          adoptCloudState(cloudDataStr, cloudTs, user);
+        } else if (syncMeta.lastSynced !== null && syncMeta.lastSynced === cloudTs){
+          pushStateToCloud(user); // cloud unchanged since our last sync -> our newer local edits simply go up
+        } else {
           var pakaiCloud = confirm(
             'Ditemukan data budget di cloud (akun ' + user.email + ') DAN di perangkat ini, dan isinya berbeda.\n\n' +
             'Tekan OK untuk PAKAI DATA CLOUD (data di perangkat ini akan ditimpa).\n' +
             'Tekan Batal untuk PAKAI DATA DI PERANGKAT INI (data cloud akan ditimpa dengan ini).'
           );
-          if (pakaiCloud){
-            state = JSON.parse(cloudDataStr);
-          } else {
-            firestoreDocRef(user).set({ data: JSON.stringify(state), updatedAt: Date.now() });
-          }
-        } else {
-          state = JSON.parse(cloudDataStr);
+          if (pakaiCloud) adoptCloudState(cloudDataStr, cloudTs, user); else pushStateToCloud(user);
         }
-      } else {
-        // no cloud copy yet for this account — seed it with whatever is currently on this device
-        firestoreDocRef(user).set({ data: JSON.stringify(state), updatedAt: Date.now() });
       }
       isFirstSnapshot = false;
       firestoreDocReady = true;
       renderAll();
       localSet(STORAGE_KEY, JSON.stringify(state));
       setSyncStatus('Tersinkron dengan akun ' + user.email + '.');
+      if (wasFirst) refreshCryptoPrices(true);
     }, function(err){
       console.error('Firestore listen error', err);
       setSyncStatus('Gagal tersambung ke cloud (' + err.message + ') — cek koneksi internet.');
+      refreshCryptoPrices(true);
     });
   }
+
   function setupAuth(){
     renderAuthBox();
     if (!firebaseEnabled) return;
@@ -815,6 +893,7 @@
         if (firestoreUnsub){ firestoreUnsub(); firestoreUnsub = null; }
         firestoreDocReady = false;
         setSyncStatus('Data tersimpan otomatis di perangkat ini.');
+        refreshCryptoPrices(true);
       }
     });
   }
@@ -937,6 +1016,8 @@
 
   /* ================= Render: Budget ================= */
   function renderBudget(){
+    renderBudgetChart();
+    renderFrekuensiBoros();
     var income = totalPemasukan();
     if ($('#budget-total-input') !== document.activeElement){
       $('#budget-total-input').value = totalBudget();
@@ -1080,6 +1161,62 @@
           '<td class="muted">' + esc(r.evaluasi||'') + '</td></tr>';
       }).join('');
     }
+  }
+
+  /* ================= Charts: which categories go over budget ================= */
+  function renderBudgetChart(){
+    var el = $('#budget-chart');
+    if (!el) return;
+    var rows = state.kategori.map(function(k){
+      var akt = aktualPerKategori(k.id);
+      var pct = k.budget > 0 ? akt / k.budget : (akt > 0 ? 1 : 0);
+      return { nama: k.nama, akt: akt, budget: k.budget, pct: pct, over: akt > k.budget };
+    });
+    rows.sort(function(a, b){ return b.pct - a.pct; });
+    el.innerHTML = rows.map(function(r){
+      var w = Math.round(Math.min(100, r.pct * 100) * 10) / 10;
+      return '<div class="bar-row">' +
+        '<div class="bar-label" title="' + esc(r.nama) + '">' + esc(r.nama) + '<small>' + rupiah(r.akt) + ' / ' + rupiah(r.budget) + '</small></div>' +
+        '<div class="bar-track"><div class="bar-fill ' + (r.over ? 'over' : 'under') + '" style="width:' + w + '%;"></div></div>' +
+        '<div class="bar-pct" style="color:' + (r.over ? 'var(--negative)' : 'var(--positive)') + ';">' + pct1(r.pct) + '</div></div>';
+    }).join('');
+  }
+
+  // How often each category has been over budget: every closed period carries a per-category snapshot (kategoriSnapshot),
+  // and the running period is counted live.
+  function hitungFrekuensiBoros(){
+    var counts = {};
+    function add(id, nama, over){
+      if (!counts[id]) counts[id] = { nama: nama, over: 0, total: 0 };
+      counts[id].total++;
+      if (over) counts[id].over++;
+    }
+    var snaps = state.riwayat.map(function(r){ return r.kategoriSnapshot; }).filter(function(s){ return Array.isArray(s) && s.length; });
+    snaps.forEach(function(s){ s.forEach(function(k){ add(k.id, k.nama, !!k.over); }); });
+    state.kategori.forEach(function(k){ add(k.id, k.nama, aktualPerKategori(k.id) > k.budget); });
+    return { counts: counts, periods: snaps.length + 1, closed: snaps.length };
+  }
+  function renderFrekuensiBoros(){
+    var el = $('#budget-freq'), subEl = $('#freq-sub');
+    if (!el) return;
+    var res = hitungFrekuensiBoros();
+    if (subEl) subEl.textContent = 'Berdasarkan ' + res.periods + ' periode (' + res.closed + ' tertutup + periode berjalan) — makin sering tutup periode, makin akurat';
+    var rows = Object.keys(res.counts).map(function(id){
+      var k = res.counts[id];
+      return { nama: k.nama, over: k.over, total: k.total, pct: k.total ? k.over / k.total : 0 };
+    }).filter(function(r){ return r.over > 0; }).sort(function(a, b){ return (b.pct - a.pct) || (b.over - a.over); });
+    if (!rows.length){
+      el.innerHTML = '<div class="empty-state">Belum ada kategori yang melebihi budget — pertahankan!</div>';
+      return;
+    }
+    el.innerHTML = rows.map(function(r){
+      var frequent = r.pct >= 0.5;
+      var w = Math.round(r.pct * 1000) / 10;
+      return '<div class="bar-row">' +
+        '<div class="bar-label" title="' + esc(r.nama) + '">' + esc(r.nama) + '<small>' + r.over + ' dari ' + r.total + ' periode</small></div>' +
+        '<div class="bar-track"><div class="bar-fill ' + (frequent ? 'over' : 'warn') + '" style="width:' + w + '%;"></div></div>' +
+        '<div class="bar-pct" style="color:' + (frequent ? 'var(--negative)' : 'var(--brass)') + ';">' + pct1(r.pct) + '</div></div>';
+    }).join('');
   }
 
   function renderAll(){
@@ -1292,6 +1429,17 @@
   /* ================= Portofolio ================= */
   function setupPortofolioForm(){
     var form = $('#form-portofolio');
+    // Typing a well-known coin (name, symbol or CoinGecko ID) while the category is still the default switches it to
+    // Crypto, so the price refresh can't silently skip the asset.
+    function autoPilihKategori(){
+      var sel = $('#pf-kategori');
+      if (sel.value !== 'Reksa Dana') return;
+      var byId = coinIndex().byId[resolveCoingeckoId($('#pf-coingecko-id').value)];
+      var byName = tebakCoinGeckoId($('#pf-nama').value, true);
+      if (byId || byName) sel.value = 'Crypto';
+    }
+    $('#pf-nama').addEventListener('input', autoPilihKategori);
+    $('#pf-coingecko-id').addEventListener('input', autoPilihKategori);
     form.addEventListener('submit', function(e){
       e.preventDefault();
       var editingId = $('#pf-editing-id').value;
@@ -1304,7 +1452,7 @@
         hargaKini: parseFloat($('#pf-harga-kini').value)||0,
         hasilLain: parseFloat($('#pf-hasil-lain').value)||0,
         keterangan: $('#pf-keterangan').value.trim(),
-        coingeckoId: $('#pf-coingecko-id').value.trim()
+        coingeckoId: resolveCoingeckoId($('#pf-coingecko-id').value) || (($('#pf-kategori').value === 'Crypto') ? tebakCoinGeckoId($('#pf-nama').value) : '')
       };
       if (editingId){
         var idx = state.portofolio.findIndex(function(a){ return a.id === editingId; });
@@ -1317,6 +1465,7 @@
       renderDashboard();
       renderPortofolio();
       saveState();
+      refreshCryptoPrices(true);
     });
     $('#pf-cancel-btn').addEventListener('click', resetPortofolioForm);
     $('#portofolio-rows').addEventListener('click', function(e){
@@ -1370,52 +1519,138 @@
     $('#btn-refresh-crypto').addEventListener('click', function(){ refreshCryptoPrices(false); });
   }
 
+  /* ---- Crypto price refresh (CoinGecko) ---- */
+  var cryptoRefreshInFlight = false, cryptoRefreshQueued = false;
+  var COIN_INDEX = null;
+  var COIN_ALIASES = { 'binance coin': 'binancecoin', 'ether': 'ethereum', 'fetch ai': 'fetch-ai', 'fetch': 'fetch-ai', 'asi': 'fetch-ai', 'pol': 'matic-network' };
+  function coinIndex(){
+    if (COIN_INDEX) return COIN_INDEX;
+    var idx = { byId: {}, byName: {}, bySymbol: {} };
+    Array.prototype.forEach.call(document.querySelectorAll('#list-coingecko-id option'), function(o){
+      var label = (o.textContent || '').trim();
+      var m = /^(.*)\s\(([^)]+)\)$/.exec(label);
+      var name = (m ? m[1] : label).toLowerCase();
+      var sym = m ? m[2].toLowerCase() : '';
+      idx.byId[o.value] = o.value;
+      idx.byName[name] = o.value;
+      if (sym) idx.bySymbol[sym] = o.value;
+    });
+    COIN_INDEX = idx;
+    return idx;
+  }
+  // Tidy what the user typed into the CoinGecko ID field: lower-case, hyphens, and map a known coin name/symbol to its ID.
+  function resolveCoingeckoId(raw){
+    var v = String(raw || '').trim().toLowerCase();
+    if (!v) return '';
+    var idx = coinIndex();
+    if (idx.byId[v]) return v;
+    var dashed = v.replace(/\s+/g, '-');
+    if (idx.byId[dashed]) return dashed;
+    if (idx.bySymbol[v]) return idx.bySymbol[v];
+    if (idx.byName[v]) return idx.byName[v];
+    if (COIN_ALIASES[v]) return COIN_ALIASES[v];
+    return dashed; // unknown coin: trust the ID as typed
+  }
+  // Guess the ID from an asset NAME ("Solana", "SOL", "fet ai"...). exactOnly = whole name must be a known coin.
+  function tebakCoinGeckoId(nama, exactOnly){
+    var n = String(nama || '').trim().toLowerCase();
+    if (!n) return '';
+    var idx = coinIndex();
+    if (idx.byId[n]) return idx.byId[n];
+    if (idx.bySymbol[n]) return idx.bySymbol[n];
+    if (idx.byName[n]) return idx.byName[n];
+    if (COIN_ALIASES[n]) return COIN_ALIASES[n];
+    if (exactOnly) return '';
+    var tokens = n.split(/[^a-z0-9.\-]+/).filter(Boolean);
+    for (var i = 0; i < tokens.length; i++){
+      var t = tokens[i];
+      if (idx.byId[t]) return idx.byId[t];
+      if (idx.bySymbol[t]) return idx.bySymbol[t];
+      if (idx.byName[t]) return idx.byName[t];
+      if (COIN_ALIASES[t]) return COIN_ALIASES[t];
+    }
+    return '';
+  }
+  function resolveAssetCoinId(a){
+    var explicit = resolveCoingeckoId(a.coingeckoId);
+    if (explicit) return explicit;
+    if (a.kategori === 'Crypto') return tebakCoinGeckoId(a.nama);
+    return '';
+  }
+  function setCryptoStatus(text, kind){
+    var el = $('#refresh-crypto-status');
+    if (!el) return;
+    el.textContent = text;
+    el.style.color = kind === 'ok' ? 'var(--positive)' : (kind === 'error' ? 'var(--negative)' : (kind === 'warn' ? 'var(--brass)' : ''));
+  }
+
   function refreshCryptoPrices(silent){
-    var statusEl = $('#refresh-crypto-status');
     var btn = $('#btn-refresh-crypto');
     if (typeof fetch !== 'function'){
-      if (!silent) statusEl.textContent = 'Browser ini tidak mendukung pengambilan harga otomatis — isi Harga kini manual seperti biasa.';
+      if (!silent) setCryptoStatus('Browser ini tidak mendukung pengambilan harga otomatis — isi Harga kini manual seperti biasa.', 'warn');
       return;
     }
-    var targets = state.portofolio.filter(function(a){ return a.kategori === 'Crypto' && a.coingeckoId; });
-    if (targets.length === 0){
-      if (!silent) statusEl.textContent = 'Belum ada aset Crypto dengan CoinGecko ID — isi field itu di form Ubah aset dulu.';
+    if (cryptoRefreshInFlight){ cryptoRefreshQueued = true; return; }
+    var jobs = [], unresolved = [], wrongCat = [];
+    state.portofolio.forEach(function(a){
+      var cgId = resolveAssetCoinId(a);
+      if (cgId) jobs.push({ assetId: a.id, nama: a.nama, cgId: cgId });
+      else if (a.kategori === 'Crypto') unresolved.push(a.nama);
+      else if (tebakCoinGeckoId(a.nama, true)) wrongCat.push(a.nama);
+    });
+    var warns = [];
+    if (unresolved.length) warns.push('Koin belum dikenali: ' + unresolved.join(', ') + ' — buka Ubah lalu isi CoinGecko ID (mis. solana, bitcoin).');
+    if (wrongCat.length) warns.push('Kategori belum Crypto: ' + wrongCat.join(', ') + ' — ubah kategorinya ke Crypto agar harga otomatis.');
+    if (jobs.length === 0){
+      if (warns.length) setCryptoStatus(warns.join(' '), 'warn');
+      else if (!silent) setCryptoStatus('Belum ada aset Crypto. Tambah aset berkategori Crypto (nama seperti Solana/Bitcoin, atau isi CoinGecko ID).', 'warn');
       return;
     }
-    var ids = Array.from(new Set(targets.map(function(a){ return a.coingeckoId; }))).join(',');
-    btn.disabled = true;
-    var originalLabel = btn.textContent;
-    btn.textContent = 'Memuat...';
-    statusEl.textContent = '';
+    var ids = Array.from(new Set(jobs.map(function(j){ return j.cgId; }))).join(',');
+    cryptoRefreshInFlight = true;
+    var originalLabel = btn ? btn.textContent : '';
+    if (btn){ btn.disabled = true; btn.textContent = 'Memuat...'; }
+    setCryptoStatus('Mengambil harga terbaru...', '');
     fetch('https://api.coingecko.com/api/v3/simple/price?ids=' + encodeURIComponent(ids) + '&vs_currencies=idr')
       .then(function(res){
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.json();
       })
       .then(function(data){
-        var updated = [];
-        targets.forEach(function(a){
-          var entry = data[a.coingeckoId];
+        var updated = [], notFound = [], changed = false;
+        jobs.forEach(function(j){
+          // Look the asset up again in the CURRENT state: cloud sync may have replaced the state objects while this
+          // request was in flight, and an update applied to the old objects would silently vanish.
+          var asset = state.portofolio.filter(function(x){ return x.id === j.assetId; })[0];
+          if (!asset) return;
+          var entry = data[j.cgId];
           if (entry && typeof entry.idr === 'number'){
-            a.hargaKini = entry.idr;
-            updated.push(a.nama);
+            asset.hargaKini = entry.idr;
+            if (!asset.coingeckoId) asset.coingeckoId = j.cgId; // remember the guessed ID
+            updated.push(j.nama);
+            changed = true;
+          } else {
+            notFound.push(j.nama + ' (' + j.cgId + ')');
           }
         });
-        if (updated.length > 0){
+        if (changed){
           renderDashboard();
           renderPortofolio();
           saveState();
-          statusEl.textContent = 'Harga diperbarui (CoinGecko): ' + updated.join(', ') + '.';
-        } else {
-          statusEl.textContent = 'Tidak ada harga yang cocok dari respons CoinGecko — cek lagi CoinGecko ID-nya.';
         }
+        var jam = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+        var parts = [];
+        if (updated.length) parts.push('Harga diperbarui ' + jam + ' (CoinGecko): ' + updated.join(', ') + '.');
+        if (notFound.length) warns.push('Tidak ditemukan di CoinGecko: ' + notFound.join(', ') + ' — cek CoinGecko ID.');
+        setCryptoStatus(parts.concat(warns).join(' '), warns.length ? 'warn' : 'ok');
       })
       .catch(function(err){
-        statusEl.textContent = 'Gagal mengambil harga dari CoinGecko (' + err.message + '). Coba lagi, atau isi Harga kini manual seperti biasa.';
+        setCryptoStatus('Gagal mengambil harga dari CoinGecko (' + err.message + '). Coba lagi sebentar lagi, atau isi Harga kini manual.', 'error');
       })
       .finally(function(){
-        btn.disabled = false;
-        btn.textContent = originalLabel;
+        cryptoRefreshInFlight = false;
+        if (btn){ btn.disabled = false; btn.textContent = originalLabel; }
+        if (cryptoRefreshQueued){ cryptoRefreshQueued = false; refreshCryptoPrices(true); }
       });
   }
 
@@ -1486,7 +1721,11 @@
       state.riwayat.unshift({
         periode: fmtTanggal(state.meta.periodeAwal) + ' – ' + fmtTanggal(state.meta.periodeAkhir),
         income: totalPemasukan(), budget: totalBudget(), aktual: totalAktual(), sisa: sisaPeriode(),
-        status: status, evaluasi: kesimpulanText(status)
+        status: status, evaluasi: kesimpulanText(status),
+        kategoriSnapshot: state.kategori.map(function(k){
+          var a = aktualPerKategori(k.id);
+          return { id: k.id, nama: k.nama, budget: k.budget, aktual: a, over: a > k.budget };
+        })
       });
       var newAwal = addDaysISO(state.meta.periodeAkhir, 1);
       var newAkhir = addDaysISO(addMonthsISO(newAwal, 1), -1);
@@ -1501,6 +1740,7 @@
 
   /* ================= Init ================= */
   document.addEventListener('DOMContentLoaded', function(){
+    var vEl = $('#app-version'); if (vEl) vEl.textContent = 'Versi ' + APP_VERSION;
     setupTabs();
     setupPemasukanForm();
     setupTransaksiForm();
@@ -1517,8 +1757,21 @@
   // Separate from the main app IIFE on purpose — this is pure "make it installable"
   // plumbing and doesn't need to touch any budgeting logic or state.
   if ('serviceWorker' in navigator) {
+    var hadController = !!navigator.serviceWorker.controller;
+    var reloadedForUpdate = false;
+    // When a newer version of the app takes over from an older cached one, reload once so the fresh version is on screen
+    // (skipped while you're typing in a field).
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+      if (!hadController || reloadedForUpdate) return;
+      var el = document.activeElement;
+      if (el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) return;
+      reloadedForUpdate = true;
+      window.location.reload();
+    });
     window.addEventListener('load', function () {
-      navigator.serviceWorker.register('./sw.js').catch(function (e) {
+      navigator.serviceWorker.register('./sw.js').then(function (reg) {
+        reg.update();
+      }).catch(function (e) {
         console.warn('Service worker gagal didaftarkan (aplikasi tetap jalan seperti biasa, hanya tanpa mode offline):', e);
       });
     });
